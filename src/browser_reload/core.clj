@@ -7,13 +7,15 @@
   Extracted from podcast-player-rn project for reusability.
   
   Usage:
-    1. Add route: [GET /dev/reload-check reload/reload-check-handler]
-    2. Wrap app: (reload/wrap-reload-script app)
-    3. On server start: (reload/start-file-watcher! paths extensions)
-    4. On server stop: (reload/stop-file-watcher!)
-  
+    1. Wrap app: (reload/wrap-reload-script app)
+       (it injects the script AND answers GET /dev/reload-check itself)
+    2. On server start: (reload/start-file-watcher! paths extensions)
+    3. On server stop: (reload/stop-file-watcher!)
+
   The middleware automatically injects JavaScript into HTML responses
-  that polls /dev/reload-check every second and reloads on changes."
+  that polls /dev/reload-check every second and reloads on changes.
+  An app that already routes /dev/reload-check to reload-check-handler
+  keeps working; the middleware answers first with the same response."
   (:require
    [clojure.string :as str]
    [hawk.core :as hawk]
@@ -186,10 +188,13 @@
 
   The script:
   - Polls /dev/reload-check every 1000ms
+  - Acts only on a 2xx answer whose whole body is a timestamp; a non-2xx
+    status, any other body, or a network error never reloads and logs one
+    console line once per kind of problem
   - Compares server timestamp to browser timestamp (greater-than check)
   - Gives applications an asynchronous, vetoable prepare lifecycle
   - Reloads only after every registered prepare promise succeeds
-  - Handles fetch errors gracefully"
+  - Handles fetch errors without reloading"
   []
   (str
    "let lastReloadTime = " @last-reload-time ";\n"
@@ -218,12 +223,30 @@
    "  if (results.some(result => result === false))\n"
    "    throw new Error('prepare returned false');\n"
    "}\n"
+   ;; A reload needs positive evidence: a 2xx answer whose whole body is a
+   ;; timestamp. A 404 page, an app's JSON error, an HTML login redirect or a
+   ;; network error is NOT a change signal; reloading on it loops forever.
+   ;; Each kind of problem logs one console line, once, then stays quiet.
+   "const brProblemsLogged = new Set();\n"
+   "function brProblemOnce(kind, message) {\n"
+   "  if (brProblemsLogged.has(kind)) return;\n"
+   "  brProblemsLogged.add(kind);\n"
+   "  console.warn('browser-reload: ' + message + ' (reload disabled until it answers with a timestamp; logged once)');\n"
+   "}\n"
    "async function brCheckReload() {\n"
    "  if (brReloadPending) return;\n"
    "  try {\n"
-   "    const resp = await fetch('/dev/reload-check');\n"
-   "    const newTime = await resp.text();\n"
-   "    const parsedTime = parseInt(newTime);\n"
+   "    const resp = await fetch('/dev/reload-check', { cache: 'no-store' });\n"
+   "    if (!resp.ok) {\n"
+   "      brProblemOnce('status', '/dev/reload-check answered HTTP ' + resp.status);\n"
+   "      return;\n"
+   "    }\n"
+   "    const newTime = String(await resp.text()).trim();\n"
+   "    if (!/^[0-9]{1,16}$/.test(newTime)) {\n"
+   "      brProblemOnce('body', '/dev/reload-check answered a body that is not a timestamp');\n"
+   "      return;\n"
+   "    }\n"
+   "    const parsedTime = Number(newTime);\n"
    "    if (parsedTime > lastReloadTime) {\n"
    "      brReloadPending = true;\n"
    "      try {\n"
@@ -243,7 +266,7 @@
    "      }\n"
    "    }\n"
    "  } catch (e) {\n"
-   "    console.error('Reload check failed:', e);\n"
+   "    brProblemOnce('network', 'reload check failed: ' + e);\n"
    "  }\n"
    "}\n"
    "function brStartReloadPolling() {\n"
@@ -275,11 +298,25 @@
 ;; Middleware
 ;; ========================================
 
+(def reload-check-path
+  "The path the injected script polls. wrap-reload-script answers it."
+  "/dev/reload-check")
+
+(defn- reload-check-request?
+  [request]
+  (and (= :get (:request-method request))
+       (= reload-check-path (:uri request))))
+
 (defn wrap-reload-script
   "Middleware that injects browser reload JavaScript into HTML responses.
 
   Also adds no-cache headers to ALL responses (HTML, CSS, JS, images) to
   prevent the browser from serving stale static resources after file changes.
+
+  Answers GET /dev/reload-check itself (with reload-check-handler), so an
+  application cannot forget the route the injected script depends on. An app
+  route for that path is never reached, which is harmless: it would have
+  returned the same answer.
 
   Only injects reload script if:
   - Response is HTML (Content-Type contains 'text/html')
@@ -300,7 +337,9 @@
     reload, but the browser serves cached CSS/JS — user sees no change"
   [handler]
   (fn [request]
-    (let [response (handler request)]
+    (let [response (if (reload-check-request? request)
+                     (reload-check-handler request)
+                     (handler request))]
       (if response
         (let [content-type (str (get-in response [:headers "Content-Type"]))
               is-html? (and (string? (:body response))

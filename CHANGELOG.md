@@ -7,7 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- The injected script can no longer reload in a loop on a bad answer. It reloads
+  only on a 2xx response whose whole body is a newer timestamp; a non-2xx status,
+  a non-timestamp body or a network error does nothing and logs one console line
+  once per kind of problem. (An app that never routed `/dev/reload-check` got its
+  own JSON 404 back and, on older versions, reloaded every second forever.)
+
 ### Added
+- `wrap-reload-script` answers `GET /dev/reload-check` itself, so the route can
+  no longer be forgotten. Existing app routes for it keep working and can be deleted.
+- Behavioural tests that run the real injected script in node (node required for
+  `clojure -M:test`).
 - Vetoable `browser-reload:prepare` lifecycle with asynchronous `waitUntil`
   settlement and a fail-closed timeout before page navigation.
 - `browser-reload:blocked` event for visible application feedback.
