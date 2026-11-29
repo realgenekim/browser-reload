@@ -41,7 +41,7 @@ Add to your `deps.edn`:
 - Keeps browser-reload's dependency footprint minimal
 - You control when/how to add development dependencies to your project
 
-### 2. Add Route & Middleware (4 lines)
+### 2. Wrap Your App (1 line)
 
 ```clojure
 (ns my-app.server
@@ -50,9 +50,7 @@ Add to your `deps.edn`:
             [ring.middleware.reload :refer [wrap-reload]]))
 
 (def routes
-  [["/" {:get home-handler}]
-   ;; Add reload endpoint (1 line)
-   ["/dev/reload-check" {:get reload/reload-check-handler}]])
+  [["/" {:get home-handler}]])
 
 ;; Base Ring handler (production-ready, no dev overhead)
 (def app
@@ -60,6 +58,7 @@ Add to your `deps.edn`:
 
 ;; Development handler with dual auto-reload support:
 ;; 1. wrap-reload-script: Injects browser JavaScript that polls /dev/reload-check
+;;    AND answers /dev/reload-check itself (no route to add, none to forget)
 ;;    → Browser auto-refreshes when server detects file changes
 ;;    → Includes no-cache headers to prevent reload loops
 ;; 2. wrap-reload: Server-side namespace reloading on each request
@@ -71,6 +70,11 @@ Add to your `deps.edn`:
       reload/wrap-reload-script      ;; Browser-side: auto-refresh (includes no-cache)
       (wrap-reload {:dirs ["src" "resources"]})))  ;; Server-side: reload namespaces
 ```
+
+Apps written for earlier versions that route
+`["/dev/reload-check" {:get reload/reload-check-handler}]` themselves keep
+working: the middleware answers that path first with the same response, so the
+route is simply never reached. You can delete it.
 
 ### 3. Start Server with File Watcher (2 lines)
 
@@ -237,13 +241,11 @@ Useful for forcing a reload without changing files.
 
 ### `reload-check-handler`
 
-Ring handler for the `/dev/reload-check` endpoint.
+Ring handler for the `/dev/reload-check` endpoint. `wrap-reload-script` already
+answers that path with it, so you do not need to route it. It stays public for
+apps that route it themselves and for non-middleware setups.
 
-```clojure
-["/dev/reload-check" {:get reload/reload-check-handler}]
-```
-
-Returns the current reload timestamp. Browser JavaScript polls this.
+Returns the current reload timestamp as plain text. Browser JavaScript polls this.
 
 ### `wrap-reload-script`
 
@@ -255,7 +257,13 @@ Ring middleware that injects browser reload JavaScript.
       reload/wrap-reload-script))
 ```
 
-Injects polling JavaScript into HTML responses automatically.
+Injects polling JavaScript into HTML responses automatically, and answers
+`GET /dev/reload-check` itself.
+
+The injected script reloads only on positive evidence: a 2xx answer whose whole
+body is a timestamp newer than the page's own. A non-2xx status (for example an
+app's JSON 404), any other body (for example an HTML login page) or a network
+error never reloads; each kind of problem logs one console line, once.
 
 ## Integration Example
 
